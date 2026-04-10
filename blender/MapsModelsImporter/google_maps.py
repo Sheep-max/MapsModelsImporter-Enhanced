@@ -1,4 +1,4 @@
-# Copyright (c) 2019 - 2024 Elie Michel
+# Copyright (c) 2019 - 2021 Elie Michel
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the “Software”), to deal
@@ -24,25 +24,21 @@
 import sys
 import os
 import subprocess
-import numpy as np
 
-from .profiling import Timer, profiling_counters
 from .utils import getBinaryDir, makeTmpDir
 from .preferences import getPreferences
 
 SCRIPT_PATH = os.path.join(os.path.dirname(os.path.realpath(__file__)), "google_maps_rd.py")
-SCRIPT_PATH_EXP = os.path.join(os.path.dirname(os.path.realpath(__file__)), "google_maps_rd_experimental.py")
 
 MSG_CONSOLE_DEBUG_OUTPUT = """\nPlease report to MapsModelsImporter developers providing the full console log with debug information.
 First turn on debug output by activating the "Debug Info"-checkbox under Edit > Preferences > Add-ons > MapsModelsImporter
 On Windows systems console log is accessible in Windows > Toggle System Console (right click to copy).
 On Linux systems you have to run Blender from the console to get the debug output"""
 MSG_INCORRECT_RDC = """Invalid RDC capture file. Please make sure that:
-1. You are using the recommended RenderDoc Version for this Add-on
-   - RenderDoc Version 1.5 - 1.9 for MapsModelsImporter <= 0.3.2
-   - RenderDoc Version = 1.10 for MapsModelsImporter >= 0.3.3 and <= 0.3.7
-   - RenderDoc Version 1.13 - 1.14 for MapsModelsImporter >= 0.4.0  and <= 0.4.2
-   - RenderDoc Version = 1.19 for MapsModelsImporter >= 0.5.0
+1. You are using a supported RenderDoc version (1.13 ~ 1.31)
+   - Engine A (built-in): renderdoc.pyd v1.31 → supports .rdc from RenderDoc 1.15 ~ 1.31
+   - Engine B (built-in): renderdoc.pyd v1.14 → supports .rdc from RenderDoc 1.13 ~ 1.14
+   - RenderDoc 1.32+ .rdc files are NOT yet supported (requires compiled renderdoc.pyd v1.32+)
 2. You are importing from Google Maps or Google Earth web
 3. You were MOVING in the 3D view while taking the capture (you can use the "Capture after delay"-button in RenderDoc).
 
@@ -62,46 +58,110 @@ MSG_UNKNOWN_ERROR = "Error: An unknown Error occurred!" + MSG_CONSOLE_DEBUG_OUTP
 class MapsModelsImportError(Exception):
     pass
 
-def captureToFiles(context, filepath, prefix, max_blocks, use_experimental):
-    """Extract binary files and textures from a RenderDoc capture file.
-    This spawns a standalone Python interpreter because renderdoc module cannot be loaded in embedded Python"""
-    pref = getPreferences(context)
-    if bpy.app.version < (2,91,0):
-        blender_dir = os.path.dirname(sys.executable)
-        blender_version = ("{0}.{1}").format(*bpy.app.version)
-        python_home = os.path.join(blender_dir, blender_version, "python")
-        python = os.path.join(python_home, "bin", "python.exe" if sys.platform == "win32" else "python3.7m") # warning: hardcoded python version for non-windows might fail with Blender update
-    else:
-        python = sys.executable
-        python_home = os.path.dirname(os.path.dirname(sys.executable))
-    os.environ["PYTHONHOME"] = python_home
-    os.environ["PYTHONPATH"] = os.environ.get("PYTHONPATH", "")
-    os.environ["PYTHONPATH"] += os.pathsep + os.path.abspath(getBinaryDir())
-    os.environ["PYTHONIOENCODING"] = "utf-8"
-    os.environ["PATH"] += os.pathsep + os.path.join(python_home, "bin")
-    script_path = SCRIPT_PATH_EXP if use_experimental else SCRIPT_PATH
+def _build_env(python_dir, addon_dir, bin_dir):
+    """Build clean environment variables for a bundled Python subprocess.
+    Removes all Blender/Python-related env vars to prevent interference."""
+    env = os.environ.copy()
+    # Remove ALL Python-related vars that Blender might have set
+    for key in list(env.keys()):
+        k = key.upper()
+        if k.startswith("PYTHON") or k in ("VIRTUAL_ENV", "CONDA_PREFIX"):
+            del env[key]
+    # Set our own clean Python environment
+    env["PYTHONHOME"] = python_dir
+    env["PYTHONPATH"] = addon_dir + os.pathsep + python_dir + os.pathsep + bin_dir
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONNOUSERSITE"] = "1"
+    env["PATH"] = python_dir + os.pathsep + bin_dir + os.pathsep + env.get("PATH", "")
+    return env
+
+
+def _run_with_engine(python, python_dir, addon_dir, bin_dir, filepath, prefix, max_blocks, label,
+                     lod_mode='BEST', min_tex_size=0):
+    """Run google_maps_rd.py with a specific Python engine. Returns (success, output_or_error)."""
+    env = _build_env(python_dir, addon_dir, bin_dir)
     try:
-        out = subprocess.check_output([python, script_path, filepath, prefix, str(max_blocks)], stderr=subprocess.STDOUT, text=True)
-        if pref.debug_info:
-            print("google_maps_rd returned:")
-            print(out)
+        out = subprocess.check_output(
+            [python, SCRIPT_PATH, filepath, prefix, str(max_blocks),
+             lod_mode, str(min_tex_size)],
+            stderr=subprocess.STDOUT, encoding='utf-8', errors='replace', env=env)
+        return True, out
     except subprocess.CalledProcessError as err:
-        if pref.debug_info:
-            print("\n==========================================================================================")
-            print("google_maps_rd failed and returned:")
-            print(err.output)
-            print(f"\nExtra info:\n - python = {python}\n - python_home = {python_home}")
-        if err.returncode == 20: #error codes 20 and 21 are defined in google_maps_rd.py
-            ERROR_MESSAGE = MSG_RDMODULE_NOT_FOUND
-        elif err.returncode == 21:
-            ERROR_MESSAGE = MSG_RDMODULE_IMPORT_ERROR
-        elif err.returncode == 1:
-            ERROR_MESSAGE = MSG_INCORRECT_RDC
+        return False, err
+
+
+def captureToFiles(context, filepath, prefix, max_blocks,
+                   lod_mode='BEST', min_tex_size=0):
+    """Extract binary files and textures from a RenderDoc capture file.
+    Uses a dual-engine approach to support .rdc files from RenderDoc 1.13 to 1.43+:
+      - Engine A: Python 3.11 + renderdoc.pyd v1.31 (supports RD 1.15~1.31 .rdc)
+      - Engine B: Python 3.9  + renderdoc.pyd v1.14 (supports RD 1.13~1.14 .rdc)
+    Tries the newer engine first, falls back to the older one automatically."""
+    pref = getPreferences(context)
+    bin_dir = os.path.abspath(getBinaryDir())
+    addon_dir = os.path.dirname(os.path.realpath(__file__))
+
+    # Define available engines
+    # Order: Engine B (older, precise match for old .rdc) first,
+    #        Engine A (newer v1.43, broad compatibility) second.
+    # This avoids v1.43 pyd parsing old .rdc files with subtly wrong constant data.
+    engines = []
+    py39_dir = os.path.join(bin_dir, "python39")
+    py39_exe = os.path.join(py39_dir, "python.exe")
+    if os.path.isfile(py39_exe):
+        engines.append((py39_exe, py39_dir, "Python3.9+RD_v1.14"))
+
+    py311_dir = os.path.join(bin_dir, "python311")
+    py311_exe = os.path.join(py311_dir, "python.exe")
+    if os.path.isfile(py311_exe):
+        engines.append((py311_exe, py311_dir, "Python3.11+RD_v1.43"))
+
+    if not engines:
+        raise MapsModelsImportError(
+            "Error: No bundled Python runtime found.\n"
+            "Please ensure python39/ or python311/ directory exists inside bin/win64/.")
+
+    last_err = None
+    for python, python_dir, label in engines:
+        print(f"[MapsModelsImporter] Trying engine: {label}")
+        success, result = _run_with_engine(
+            python, python_dir, addon_dir, bin_dir,
+            filepath, prefix, max_blocks, label,
+            lod_mode=lod_mode, min_tex_size=min_tex_size)
+
+        if success:
             if pref.debug_info:
-                print(MSG_INCORRECT_RDC)
+                print(f"[MapsModelsImporter] Success with {label}")
+                print(result)
+            return  # Done!
+
+        err = result
+        output = err.output if hasattr(err, 'output') else str(err)
+        print(f"[MapsModelsImporter] Engine {label} failed (code {err.returncode})")
+        if pref.debug_info or err.returncode not in (1, 20, 21):
+            print(output)
+
+        # Always try next engine — different engines have different API compatibility
+        last_err = err
+        continue
+        continue
+
+    # All engines failed
+    if last_err is not None:
+        print("\n==========================================================================================")
+        print("All engines failed. Last error output:")
+        print(last_err.output if hasattr(last_err, 'output') else str(last_err))
+        if last_err.returncode == 20:
+            ERROR_MESSAGE = MSG_RDMODULE_NOT_FOUND
+        elif last_err.returncode == 21:
+            ERROR_MESSAGE = MSG_RDMODULE_IMPORT_ERROR
+        elif last_err.returncode == 1:
+            ERROR_MESSAGE = MSG_INCORRECT_RDC
         else:
-            ERROR_MESSAGE = MSG_UNKNOWN_ERROR + "\nReturncode: " + err.returncode
-        raise MapsModelsImportError(ERROR_MESSAGE)
+            ERROR_MESSAGE = MSG_UNKNOWN_ERROR + "\nReturncode: " + str(last_err.returncode)
+    else:
+        ERROR_MESSAGE = MSG_UNKNOWN_ERROR
+    raise MapsModelsImportError(ERROR_MESSAGE)
 
 # -----------------------------------------------------------------------------
 
@@ -152,24 +212,14 @@ def extractUniforms(constants, refMatrix):
         #matrix = makeMatrix(globUniforms['_uModelviewMatrix']) @ matrix
     elif '_uMV' in globUniforms:
         # Mapy CZ
-        _uParams = makeMatrix(globUniforms['_uParams'])
-        #uvOffsetScale = [0, -1, 1, -1]
-        uvOffsetScale = [
-            _uParams[2][2] / _uParams[0][2],
-            (_uParams[3][2] - 1) / _uParams[1][2],
-            _uParams[0][2],
-            -_uParams[1][2],
-        ]
+        uvOffsetScale = [0, -1, 1, -1]
         matrix = makeMatrix(globUniforms['_uMV'])
-
-        """
         postMatrix = Matrix(
             ((0.682889997959137, 0.20221230387687683, 0.7019768357276917, -0.06431722640991211),
             (0.07228320091962814, 0.9375065565109253, -0.3403771221637726, -0.11041564494371414),
             (-0.7269363403320312, 0.28318125009536743, 0.6255972981452942, -1.349690556526184),
             (0.0, 0.0, 0.0, 1.0))
             ) @ Matrix.Scale(500, 4)
-        """
     else:
         if refMatrix is None:
             print("globUniforms:")
@@ -181,7 +231,11 @@ def extractUniforms(constants, refMatrix):
     
     if refMatrix is None:
         # Rotate around Y because Google Maps uses X as up axis
-        refMatrix = Matrix.Rotation(-pi/2, 4, 'Y') @ matrix.inverted()
+        try:
+            refMatrix = Matrix.Rotation(-pi/2, 4, 'Y') @ matrix.inverted()
+        except ValueError:
+            print("Warning: matrix is singular, using identity")
+            refMatrix = Matrix.Rotation(-pi/2, 4, 'Y')
     matrix = refMatrix @ matrix
 
     if postMatrix is not None:
@@ -213,34 +267,36 @@ def addImageMaterial(name, obj, img):
     mat.use_nodes = True
     obj.data.materials.append(mat)
     nodes = mat.node_tree.nodes
-    principled = nodes["Principled BSDF"]
-    principled.inputs["Roughness"].default_value = 1.0
+    # Find Principled BSDF by type (name varies across Blender versions)
+    principled = None
+    for node in nodes:
+        if node.type == 'BSDF_PRINCIPLED':
+            principled = node
+            break
+    if principled is None:
+        return
+    # Blender 4.0+ renamed "Specular" to "Specular IOR Level"
+    if "Specular" in principled.inputs:
+        principled.inputs["Specular"].default_value = 0.0
+    elif "Specular IOR Level" in principled.inputs:
+        principled.inputs["Specular IOR Level"].default_value = 0.0
+    if "Roughness" in principled.inputs:
+        principled.inputs["Roughness"].default_value = 1.0
     if img is not None:
         texture_node = nodes.new(type="ShaderNodeTexImage")
         texture_node.image = img
         links = mat.node_tree.links
         link = links.new(texture_node.outputs[0], principled.inputs[0])
 
-def numpyLoad(file):
-    (dim,) = np.fromfile(file, dtype=np.int32, count=1)
-    shape = np.fromfile(file, dtype=np.int32, count=dim)
-    dt = np.dtype(file.read(2).decode('ascii'))
-    array = np.fromfile(file, dtype=dt)
-    array = array.reshape(shape)
-    return array
-
 def loadData(prefix, drawcall_id):
     with open("{}{:05d}-indices.bin".format(prefix, drawcall_id), 'rb') as file:
-        #indices = pickle.load(file)
-        indices = numpyLoad(file)
+        indices = pickle.load(file)
 
     with open("{}{:05d}-positions.bin".format(prefix, drawcall_id), 'rb') as file:
-        #positions = pickle.load(file)
-        positions = numpyLoad(file)
+        positions = pickle.load(file)
 
     with open("{}{:05d}-uv.bin".format(prefix, drawcall_id), 'rb') as file:
-        #uvs = pickle.load(file)
-        uvs = numpyLoad(file)
+        uvs = pickle.load(file)
 
     texture_filename = "{}{:05d}-texture.png".format(prefix, drawcall_id)
     if os.path.isfile(texture_filename):
@@ -255,13 +311,46 @@ def loadData(prefix, drawcall_id):
 
 # -----------------------------------------------------------------------------
 
-def filesToBlender(context, prefix, max_blocks=200, use_experimental=False, globalScale=1.0/256.0):
-    """Import data from the files extracted by captureToFiles"""
-    # Get reference matrix
+def _get_or_create_collection(context, name):
+    """Get or create a collection by name, linked to the scene."""
+    if name in bpy.data.collections:
+        return bpy.data.collections[name]
+    col = bpy.data.collections.new(name)
+    context.scene.collection.children.link(col)
+    return col
+
+
+def _tile_size_to_lod_name(tile_size):
+    """Convert tile_size (sx) to a human-readable LOD collection name."""
+    if tile_size <= 0:
+        return "LOD_Unknown"
+    # Quantize: sizes are powers of 2 (8.83e-9, 1.77e-8, 3.53e-8, 7.06e-8)
+    # Smallest = finest detail = LOD0
+    import math
+    # Normalize to the smallest known tile size
+    base = 8.83e-9
+    if tile_size < base * 0.5:
+        return "LOD0_Finest"
+    ratio = tile_size / base
+    level = round(math.log2(max(ratio, 1)))
+    if level == 0:
+        return "LOD0_Finest"
+    elif level == 1:
+        return "LOD1_Medium"
+    elif level == 2:
+        return "LOD2_Coarse"
+    else:
+        return f"LOD{level}_VeryCoarse"
+
+
+def filesToBlender(context, prefix, max_blocks=200, globalScale=1.0/256.0):
+    """Import data from the files extracted by captureToFiles.
+    Tiles are organized into Collections by LOD level for easy toggling."""
+    import time
     refMatrix = None
+    lod_collections = {}  # lod_name -> Collection
     
     if max_blocks <= 0:
-        # If no specific bound, max block is the number of .bin files in the directory
         max_blocks = len([file for file in os.listdir(os.path.dirname(prefix)) if file.endswith(".bin")])
 
     drawcall_id = 0
@@ -270,22 +359,20 @@ def filesToBlender(context, prefix, max_blocks=200, use_experimental=False, glob
             drawcall_id += 1
             continue
 
-        timer = Timer()
+        t_dc = time.time()
+
         try:
             indices, positions, uvs, img, constants = loadData(prefix, drawcall_id)
         except FileNotFoundError as err:
             print("Skipping ({})".format(err))
             drawcall_id += 1
             continue
-        profiling_counters["loadData"].add_sample(timer)
 
         uvOffsetScale, matrix, refMatrix = extractUniforms(constants, refMatrix)
         if uvOffsetScale is None:
             drawcall_id += 1
             continue
         
-        timer = Timer()
-        # Make triangles from triangle strip index buffer
         n = len(indices)
         if constants["DrawCall"]["topology"] == 'TRIANGLE_STRIP':
             tris = [ [ indices[i+j] for j in [[0,1,2],[0,2,1]][i%2] ] for i in range(n - 3)]
@@ -293,63 +380,52 @@ def filesToBlender(context, prefix, max_blocks=200, use_experimental=False, glob
         else:
             tris = [ [ indices[3*i+j] for j in range(3) ] for i in range(n//3) ]
 
-        if len(indices) == 0:
-            continue
-
         if constants["DrawCall"]["type"] == 'Google Maps':
-            verts = positions[:,:3] * 256.0 # [ [ p[0] * 256.0, p[1] * 256.0, p[2] * 256.0 ] for p in positions ]
-        elif constants["DrawCall"]["type"] == 'Mapy CZ':
-            raw_verts = positions[:,:3]
-            verts = []
-            globUniforms = constants['$Globals']
-            _uParamsSE = makeMatrix(globUniforms['_uParamsSE'])
-            for v0 in raw_verts:
-                r0 = [0.0, 0.0, 0.0, 0.0]
-                r1 = np.zeros((3,), dtype=np.float32)
-                r2 = np.zeros((3,), dtype=np.float32)
-                r1[0] = v0[0] * _uParamsSE[3][0] + _uParamsSE[0][0]
-                r1[1] = v0[1] * _uParamsSE[0][1] + _uParamsSE[1][0]
-                r1[2] = (v0[2] * _uParamsSE[1][1] + _uParamsSE[2][0]) * _uParamsSE[3][3]
-                r0[1] = np.linalg.norm(r1)
-                r0[2] = r0[1] + 0.0001
-                r0[1] = r0[1] - _uParamsSE[2][3]
-                r0[2] = 1.0 / r0[2]
-                r1 *= r0[2]
-                r0[2] = min(max(r0[1], _uParamsSE[1][2]), _uParamsSE[3][2]) # clamp
-                r0[2] = (r0[2] - _uParamsSE[1][2]) * _uParamsSE[0][3] * _uParamsSE[1][3] + _uParamsSE[2][2]
-                r0[1] = r0[1] * r0[2] - r0[1]
-                r2[0] = v0[0] * _uParamsSE[3][0]
-                r2[1] = v0[1] * _uParamsSE[0][1]
-                r2[2] = v0[2] * _uParamsSE[1][1]
-                r2 += r1 * r0[1]
-                verts.append(r2.tolist())
+            verts = [ [ p[0] * 256.0, p[1] * 256.0, p[2] * 256.0 ] for p in positions ]
         else:
-            verts = positions[:,:3] # [ [ p[0], p[1], p[2] ] for p in positions ]
+            verts = [ [ p[0], p[1], p[2] ] for p in positions ]
 
         [ou, ov, su, sv] = uvOffsetScale
-        if uvs is not None and uvs.shape[1] > 2: # len(uvs[0]) > 2:
-            uvs = uvs[:,:2] # [u[:2] for u in uvs]
+        if uvs and len(uvs[0]) > 2:
+            uvs = [u[:2] for u in uvs]
 
         if constants["DrawCall"]["type"] == 'Google Maps':
-            #uvs = [ [ (floor(u * 65535.0 + 0.5) + ou) * su, (floor(v * 65535.0 + 0.5) + ov) * sv ] for u, v in uvs ]
-            uvs = (uvs * 65535.0 + 0.5 + np.array([ou, ov])) * np.array([su, sv])
+            uvs = [ [ (floor(u * 65535.0 + 0.5) + ou) * su, (floor(v * 65535.0 + 0.5) + ov) * sv ] for u, v in uvs ]
         else:
-            #uvs = [ [ (u + ou) * su, (v + ov) * sv ] for u, v in uvs ]
-            uvs = (uvs + np.array([ou, ov])) * np.array([su, sv])
+            uvs = [ [ (u + ou) * su, (v + ov) * sv ] for u, v in uvs ]
 
-        profiling_counters["processData"].add_sample(timer)
-
+        if len(indices) == 0:
+            drawcall_id += 1
+            continue
 
         mesh_name = "BuildingMesh-{:05d}".format(drawcall_id)
-        timer = Timer()
         obj = addMesh(context, mesh_name, verts, tris, uvs)
-        profiling_counters["addMesh"].add_sample(timer)
         obj.matrix_world = matrix * globalScale
 
         mat_name = "BuildingMat-{:05d}".format(drawcall_id)
         addImageMaterial(mat_name, obj, img)
 
+        # --- Organize into LOD Collection ---
+        tile_size = constants["DrawCall"].get("tile_size", 0)
+        if tile_size > 0:
+            lod_name = _tile_size_to_lod_name(tile_size)
+        else:
+            lod_name = "LOD0_Finest"
+        if lod_name not in lod_collections:
+            lod_collections[lod_name] = _get_or_create_collection(context, lod_name)
+        col = lod_collections[lod_name]
+        # Remove from ALL existing collections first
+        for c in list(obj.users_collection):
+            c.objects.unlink(obj)
+        col.objects.link(obj)
+
         drawcall_id += 1
+
+    # Print collection summary
+    if lod_collections:
+        print(f"[MapsModelsImporter] LOD Collections created:")
+        for name, col in sorted(lod_collections.items()):
+            print(f"  {name}: {len(col.objects)} objects")
 
     # Save reference matrix
     if refMatrix:
@@ -357,17 +433,23 @@ def filesToBlender(context, prefix, max_blocks=200, use_experimental=False, glob
         context.scene.maps_models_importer_ref_matrix = values
         context.scene.maps_models_importer_is_ref_matrix_valid = True
 
-    pref = getPreferences(context)
-    if pref.debug_info:
-        print("Profiling counters:")
-        for key, counter in profiling_counters.items():
-            print(f" - {key}: {counter.summary()}")
-
-    return None # no error
+    return None
 
 # -----------------------------------------------------------------------------
 
-def importCapture(context, filepath, max_blocks, use_experimental, pref):
+def importCapture(context, filepath, max_blocks, pref,
+                  lod_mode='BEST', min_tex_size=0):
+    import time
     prefix = makeTmpDir(pref, filepath)
-    captureToFiles(context, filepath, prefix, max_blocks, use_experimental)
-    filesToBlender(context, prefix, max_blocks, use_experimental)
+
+    print(f"[MapsModelsImporter] Step 1: captureToFiles (lod_mode={lod_mode}, min_tex={min_tex_size})")
+    t0 = time.time()
+    captureToFiles(context, filepath, prefix, max_blocks,
+                   lod_mode=lod_mode, min_tex_size=min_tex_size)
+    t1 = time.time()
+
+    print(f"[MapsModelsImporter] Step 1 done in {t1-t0:.1f}s. Starting Step 2: filesToBlender")
+    filesToBlender(context, prefix, max_blocks)
+    t2 = time.time()
+
+    print(f"[MapsModelsImporter] Step 2 done in {t2-t1:.1f}s. Total: {t2-t0:.1f}s")

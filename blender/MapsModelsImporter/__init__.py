@@ -22,14 +22,15 @@
 # from Maps services
 
 bl_info = {
-    "name": "Maps Models Importer",
-    "author": "Elie Michel",
-    "version": (0, 7, 0),
-    "blender": (4, 1, 0),
-    "location": "File > Import > Google Maps Capture",
-    "description": "Import meshes from a Google Maps or Google Earth capture",
+    "name": "Maps Models Importer (Enhanced)",
+    "author": "Elie Michel (original), Enhanced by Community",
+    "version": (0, 5, 0),
+    "blender": (4, 0, 0),
+    "location": "File > Import > Google Maps Capture (.rdc)",
+    "description": "Import 3D meshes from Google Maps/Earth captures (RenderDoc 1.13~1.43). "
+                   "Features: dual-engine, LOD filtering, quadtree dedup, auto-fill, Collection grouping",
     "warning": "",
-    "wiki_url": "",
+    "doc_url": "https://github.com/Sheep-max/MapsModelsImporter-Enhanced",
     "category": "Import-Export",
 }
 

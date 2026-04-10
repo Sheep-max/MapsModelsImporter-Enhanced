@@ -23,6 +23,21 @@
 
 import renderdoc as rd
 
+def _status_ok(status):
+    """Check if a status is OK, compatible with all RenderDoc versions."""
+    if hasattr(status, 'OK'):
+        # v1.13 and older: status is a ResultDetails object with .OK() method
+        return status.OK()
+    else:
+        # v1.14+: status is a ReplayStatus enum, compare directly
+        return status == rd.ReplayStatus.Succeeded
+
+def _status_msg(status):
+    """Get status message string, compatible with all RenderDoc versions."""
+    if hasattr(status, 'Message'):
+        return status.Message()
+    return str(status)
+
 class CaptureWrapper():
     def __init__(self, filename):
         self.filename = filename
@@ -32,8 +47,8 @@ class CaptureWrapper():
         self.cap = rd.OpenCaptureFile()
         status = self.cap.OpenFile(self.filename, '', None)
 
-        if not status.OK():
-            print("Couldn't open file: " + status.Message())
+        if not _status_ok(status):
+            print("Couldn't open file: " + _status_msg(status))
             self.err = True
             return None
 
@@ -44,20 +59,18 @@ class CaptureWrapper():
         
         status, self.controller = self.cap.OpenCapture(rd.ReplayOptions(), None)
 
-        if not status.OK():
-            print("Couldn't initialise replay: " + status.Message())
-            if status.code == 15:
-                print("This is likely due to an unsupported version of RenderDoc.")
+        if not _status_ok(status):
+            msg = _status_msg(status)
+            print("Couldn't initialise replay: " + msg)
+            # Ensure "incompatible version" is in output for engine fallback detection
+            if "incompatible" in msg.lower() or "version" in msg.lower():
+                print("INCOMPATIBLE VERSION detected - this .rdc may need a different RenderDoc module version")
             self.cap.Shutdown()
             self.err = True
             return None
-
-        # Once the replay is created, the CaptureFile can be shut down, there
-        # is no dependency on it by the ReplayController.
-        self.cap.Shutdown()
-
         return self.controller
         
     def __exit__(self, type, value, traceback):
         if not self.err:
             self.controller.Shutdown()
+            self.cap.Shutdown()

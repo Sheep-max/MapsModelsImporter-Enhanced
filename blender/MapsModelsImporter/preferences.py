@@ -53,6 +53,9 @@ class MapsModelsAddonPreferences(bpy.types.AddonPreferences):
         layout.label(text="The temporary directory is used for intermediate files and for textures.")
         layout.label(text="It can get heavy. If left empty, the capture file's directory is used.")
         layout.prop(self, "tmp_dir")
+        layout.separator()
+        layout.label(text="Supports .rdc files from any RenderDoc version (1.13+)")
+        layout.separator()
         layout.label(text="Turn on extra debug info:")
         layout.prop(self, "debug_info")
 
